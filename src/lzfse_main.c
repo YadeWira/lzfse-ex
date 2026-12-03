@@ -135,25 +135,33 @@ typedef struct stat lzfse_stat_t;
 #  define LZFSE_STAT stat
 #endif
 
+#if !defined(_WIN32)
 // True if both stat results describe the same file.
 static int lzfse_same_file(const lzfse_stat_t *a, const lzfse_stat_t *b) {
-#if defined(_WIN32)
-  // Microsoft's stat leaves st_ino at 0; the caller falls back to comparing
-  // full paths in that case.
-  if (a->st_ino == 0 || b->st_ino == 0)
-    return 0;
-#endif
   return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
-
-#if defined(_WIN32)
-// Case-insensitive comparison of the full paths, used for the same-file check
-// when the file IDs are not available.
-static int lzfse_same_path(const char *a, const char *b) {
-  char fa[4096], fb[4096];
-  if (_fullpath(fa, a, sizeof(fa)) == 0 || _fullpath(fb, b, sizeof(fb)) == 0)
+#else
+// True if the open input and the pathname refer to the same file. The check
+// uses file IDs from GetFileInformationByHandle, which resolves symbolic links
+// and distinguishes hard links; the stat fields are not reliable on Windows.
+// CreateFileA with no access rights and OPEN_EXISTING does not modify the file.
+static int lzfse_same_file_handle(HANDLE in, const char *path) {
+  BY_HANDLE_FILE_INFORMATION in_info, out_info;
+  int same = 0;
+  HANDLE out = CreateFileA(path, 0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE |
+                               FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                           NULL);
+  if (out == INVALID_HANDLE_VALUE)
     return 0;
-  return _stricmp(fa, fb) == 0;
+  if (GetFileInformationByHandle(in, &in_info) &&
+      GetFileInformationByHandle(out, &out_info))
+    same = in_info.dwVolumeSerialNumber == out_info.dwVolumeSerialNumber &&
+           in_info.nFileIndexHigh == out_info.nFileIndexHigh &&
+           in_info.nFileIndexLow == out_info.nFileIndexLow;
+  CloseHandle(out);
+  return same;
 }
 #endif
 
@@ -319,15 +327,14 @@ int main(int argc, char **argv) {
     // Refusing output = input keeps a mistaken command line from replacing the
     // original with compressed data, and an interrupted run from destroying it.
     if (out_file != 0) {
-      lzfse_stat_t out_st;
       int same = 0;
-      if (LZFSE_STAT(out_file, &out_st) == 0) {
-        same = lzfse_same_file(&st, &out_st);
 #if defined(_WIN32)
-        if (!same)
-          same = lzfse_same_path(in_file, out_file);
+      same = lzfse_same_file_handle((HANDLE)_get_osfhandle(in_fd), out_file);
+#else
+      lzfse_stat_t out_st;
+      if (LZFSE_STAT(out_file, &out_st) == 0)
+        same = lzfse_same_file(&st, &out_st);
 #endif
-      }
       if (same) {
         fprintf(stderr, "%s: refusing to overwrite the input file\n", out_file);
         exit(1);
