@@ -101,6 +101,72 @@ if(result EQUAL 0)
   message(FATAL_ERROR "decoding garbage was reported as success")
 endif()
 
+# --- A failed run must not damage an existing output file ----------------
+set(GUARD "${LZFSE_WORK_DIR}/guard.out")
+file(WRITE "${GUARD}" "keep me")
+lzfse_run(result -decode -i "${GARBAGE}" -o "${GUARD}")
+if(result EQUAL 0)
+  message(FATAL_ERROR "decoding garbage over an existing output was reported as success")
+endif()
+file(READ "${GUARD}" guard_data)
+if(NOT "${guard_data}" STREQUAL "keep me")
+  message(FATAL_ERROR "a failed run modified the existing output file")
+endif()
+
+# --- Output = input is refused, and the input is left intact -------------
+set(SAME "${LZFSE_WORK_DIR}/same.bin")
+file(WRITE "${SAME}" "the output must never be the input")
+file(SHA256 "${SAME}" same_hash_before)
+lzfse_run(result -encode -i "${SAME}" -o "${SAME}")
+if(result EQUAL 0)
+  message(FATAL_ERROR "using the input file as output was reported as success")
+endif()
+file(SHA256 "${SAME}" same_hash_after)
+if(NOT same_hash_before STREQUAL same_hash_after)
+  message(FATAL_ERROR "the input file was modified when used as output")
+endif()
+
+# The same check must catch a symbolic link to the input. Symlinks are only
+# created on POSIX; the Windows build relies on file IDs and full paths.
+if(UNIX)
+  execute_process(
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "${SAME}"
+            "${LZFSE_WORK_DIR}/same-link.bin"
+    RESULT_VARIABLE same_link_result ERROR_QUIET)
+  if(same_link_result EQUAL 0)
+    lzfse_run(result -encode -i "${SAME}" -o "${LZFSE_WORK_DIR}/same-link.bin")
+    if(result EQUAL 0)
+      message(FATAL_ERROR "writing through a symlink to the input was reported as success")
+    endif()
+    file(SHA256 "${SAME}" same_hash_after_link)
+    if(NOT same_hash_before STREQUAL same_hash_after_link)
+      message(FATAL_ERROR "the input file was modified through a symlink")
+    endif()
+  endif()
+endif()
+
+# --- A successful run leaves no temporary file behind --------------------
+set(REPLACED "${LZFSE_WORK_DIR}/replaced.lzfse")
+set(REPLACED_OUT "${LZFSE_WORK_DIR}/replaced.out")
+file(WRITE "${REPLACED}" "stale contents that must disappear")
+lzfse_run(result -encode -i "${SAME}" -o "${REPLACED}")
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "encoding over an existing output failed (${result})")
+endif()
+file(GLOB leftovers "${REPLACED}.tmp.*")
+if(leftovers)
+  message(FATAL_ERROR "temporary files left behind: ${leftovers}")
+endif()
+lzfse_run(result -decode -i "${REPLACED}" -o "${REPLACED_OUT}")
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "decoding the replaced output failed (${result})")
+endif()
+file(SHA256 "${SAME}" same_hash_final)
+file(SHA256 "${REPLACED_OUT}" replaced_hash)
+if(NOT same_hash_final STREQUAL replaced_hash)
+  message(FATAL_ERROR "the replaced output does not decode to the input")
+endif()
+
 # --- Normal roundtrip still works ----------------------------------------
 set(INPUT "${LZFSE_WORK_DIR}/input.bin")
 set(INPUT_CMP "${LZFSE_WORK_DIR}/input-roundtrip.lzfse")

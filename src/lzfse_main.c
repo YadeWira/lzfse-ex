@@ -58,10 +58,21 @@ ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSI
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#if defined(_MSC_VER)
+#if defined(_WIN32)
 #  include <io.h>
+#  include <process.h>
+#  if !defined(WIN32_LEAN_AND_MEAN)
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  if !defined(NOMINMAX)
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
-#else
+#endif
+// MinGW is both _WIN32 and POSIX-ish: it reaches the gettimeofday() branch in
+// get_time() and needs these headers even though it builds with the Windows
+// file APIs above.
+#if !defined(_MSC_VER)
 #  include <sys/time.h>
 #  include <unistd.h>
 #endif
@@ -115,6 +126,106 @@ void usage(int argc, char **argv) {
     fprintf(stderr, __VA_ARGS__);                                              \
     exit(1);                                                                   \
   } while (0)
+
+#if defined(_WIN32)
+typedef struct _stat64 lzfse_stat_t;
+#  define LZFSE_STAT _stat64
+#else
+typedef struct stat lzfse_stat_t;
+#  define LZFSE_STAT stat
+#endif
+
+// True if both stat results describe the same file.
+static int lzfse_same_file(const lzfse_stat_t *a, const lzfse_stat_t *b) {
+#if defined(_WIN32)
+  // Microsoft's stat leaves st_ino at 0; the caller falls back to comparing
+  // full paths in that case.
+  if (a->st_ino == 0 || b->st_ino == 0)
+    return 0;
+#endif
+  return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+#if defined(_WIN32)
+// Case-insensitive comparison of the full paths, used for the same-file check
+// when the file IDs are not available.
+static int lzfse_same_path(const char *a, const char *b) {
+  char fa[4096], fb[4096];
+  if (_fullpath(fa, a, sizeof(fa)) == 0 || _fullpath(fb, b, sizeof(fb)) == 0)
+    return 0;
+  return _stricmp(fa, fb) == 0;
+}
+#endif
+
+// Write buf[0..size) to path without ever leaving a truncated file under the
+// final name: write a temporary file in the same directory, sync it, and
+// rename it over the destination. A killed or failed run leaves at most a
+// temporary file, never a damaged destination.
+static int lzfse_write_file(const char *path, const uint8_t *buf, size_t size) {
+  size_t path_len = strlen(path);
+  char *tmp = (char *)malloc(path_len + 32);
+  if (tmp == 0) {
+    perror("malloc");
+    return -1;
+  }
+#if defined(_WIN32)
+  sprintf(tmp, "%s.tmp.%ld", path, (long)_getpid());
+#else
+  sprintf(tmp, "%s.tmp.%ld", path, (long)getpid());
+#endif
+
+#if defined(_WIN32)
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, S_IWRITE);
+#else
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0644);
+#endif
+  if (fd < 0) {
+    perror(tmp);
+    free(tmp);
+    return -1;
+  }
+
+  int failed = 0;
+  for (size_t pos = 0; pos < size;) {
+    ptrdiff_t w = write(fd, buf + pos, size - pos);
+    if (w <= 0) {
+      failed = 1;
+      break;
+    }
+    pos += (size_t)w;
+  }
+#if defined(_WIN32)
+  if (!failed && _commit(fd) != 0)
+    failed = 1;
+#else
+  if (!failed && fsync(fd) != 0)
+    failed = 1;
+#endif
+  if (close(fd) != 0)
+    failed = 1;
+  if (failed) {
+    remove(tmp);
+    free(tmp);
+    return -1;
+  }
+
+#if defined(_WIN32)
+  if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+    remove(tmp);
+    free(tmp);
+    return -1;
+  }
+#else
+  if (rename(tmp, path) != 0) {
+    perror(tmp);
+    remove(tmp);
+    free(tmp);
+    return -1;
+  }
+#endif
+  free(tmp);
+  return 0;
+}
 
 int main(int argc, char **argv) {
   const char *in_file = 0;  // stdin
@@ -203,6 +314,24 @@ int main(int argc, char **argv) {
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
       fprintf(stderr, "File is too large\n");
       exit(1);
+    }
+
+    // Refusing output = input keeps a mistaken command line from replacing the
+    // original with compressed data, and an interrupted run from destroying it.
+    if (out_file != 0) {
+      lzfse_stat_t out_st;
+      int same = 0;
+      if (LZFSE_STAT(out_file, &out_st) == 0) {
+        same = lzfse_same_file(&st, &out_st);
+#if defined(_WIN32)
+        if (!same)
+          same = lzfse_same_path(in_file, out_file);
+#endif
+      }
+      if (same) {
+        fprintf(stderr, "%s: refusing to overwrite the input file\n", out_file);
+        exit(1);
+      }
     }
     in_allocated = (size_t)st.st_size;
   } else {
@@ -359,42 +488,34 @@ int main(int argc, char **argv) {
   }
 
   // Write output
-  int out_fd = -1;
-  if (out_file) {
-#if defined(_WIN32)
-    out_fd = open(out_file, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY,
-      S_IWRITE);
-#else
-    out_fd = open(out_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-#endif
-    if (out_fd < 0) {
-      perror(out_file);
+  if (out_file != 0) {
+    // Atomic: the destination is replaced only once the temporary file is
+    // complete and synced, so an interrupted run cannot leave a truncated
+    // file under the final name.
+    if (lzfse_write_file(out_file, out, out_size) != 0) {
+      fprintf(stderr, "%s: failed to write the output file\n", out_file);
       exit(1);
     }
   } else {
-    out_fd = 1; // stdout
+    int out_fd = 1; // stdout
 #if defined(_WIN32)
     if (setmode(out_fd, O_BINARY) == -1) {
       perror("setmode");
       exit(1);
     }
 #endif
-  }
-  for (size_t out_pos = 0; out_pos < out_size;) {
-    ptrdiff_t w = write(out_fd, out + out_pos, out_size - out_pos);
-    if (w < 0) {
-      perror("write");
-      exit(1);
+    for (size_t out_pos = 0; out_pos < out_size;) {
+      ptrdiff_t w = write(out_fd, out + out_pos, out_size - out_pos);
+      if (w < 0) {
+        perror("write");
+        exit(1);
+      }
+      if (w == 0) {
+        fprintf(stderr, "Failed to write to output file\n");
+        exit(1);
+      }
+      out_pos += (size_t)w;
     }
-    if (w == 0) {
-      fprintf(stderr, "Failed to write to output file\n");
-      exit(1);
-    }
-    out_pos += (size_t)w;
-  }
-  if (out_file != 0) {
-    close(out_fd);
-    out_fd = -1;
   }
 
   free(in);
