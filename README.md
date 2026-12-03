@@ -1,157 +1,171 @@
-LZFSE (lzfse-ex)
-================
+# lzfse-ex
 
-`lzfse-ex` is a fork of the Apple LZFSE reference implementation, focused on
-portable, robust builds. See [CHANGELOG.md](CHANGELOG.md) for the changes in
-this fork.
+**A maintained line of Apple's LZFSE reference codec**: the same LZFSE format and C API, with
+portable builds, a hardened decoder, and a command line tool that cannot destroy its input.
 
 | Component | Status |
 |---|---|
-| CI | [![CI](https://github.com/YadeWira/lzfse-ex/actions/workflows/ci.yml/badge.svg)](https://github.com/YadeWira/lzfse-ex/actions/workflows/ci.yml) |
-| Latest release | [![Release](https://img.shields.io/github/v/release/YadeWira/lzfse-ex)](https://github.com/YadeWira/lzfse-ex/releases/latest) |
-| Library (encode/decode) | ✅ Stable |
-| Command line tool | ✅ Stable |
-| Linux x86 / x86-64 | ✅ Tested |
-| Linux ARM64 | ✅ Tested |
-| Linux ARM 32-bit | ❌ Not supported |
-| Windows x86 (Windows XP SP3 or later) | ✅ Tested |
-| Windows x86-64 (Windows 7 or later) | ✅ Tested |
-| macOS Intel / Apple Silicon | ✅ Tested |
-| Big-endian targets | ❌ Not supported |
+| CI | [![CI][ci-badge]][ci] |
+| Latest release | [![Release][release-badge]][release] |
 
-This is the reference C implementation of the LZFSE compressor introduced in the
-[Compression library](https://developer.apple.com/library/mac/documentation/Performance/Reference/Compression/index.html) with OS X 10.11 and iOS 9.
+```sh
+lzfse -encode -i file -o file.lzfse
+lzfse -decode -i file.lzfse -o file
+```
 
-LZFSE is a Lempel-Ziv style data compression algorithm using Finite State Entropy coding.
-It targets similar compression rates at higher compression and decompression speed compared to deflate using zlib.
+LZFSE is the Lempel-Ziv + Finite State Entropy compressor Apple ships since OS X 10.11 and iOS 9.
+It targets deflate-like ratios at higher encode and decode speed. This fork is based on Apple's
+lzfse-1.0 and keeps the format and the API unchanged: it is lossless, every stream it writes
+decodes with Apple's implementation, and every stream Apple's implementation wrote decodes here.
 
-Files
------
-    README.md                             This file ;-)
-    Makefile                              Linux / macOS Makefile
-    lzfse.xcodeproj                       Xcode project
+## What this line adds
 
-    src/lzfse.h                           Main LZFSE header
-    src/lzfse_tunables.h                  LZFSE encoder configuration
-    src/lzfse_internal.h                  LZFSE internal header
-    src/lzfse_decode.c                    LZFSE decoder API entry point
-    src/lzfse_encode.c                    LZFSE encoder API entry point
-    src/lzfse_decode_base.c               LZFSE decoder internal functions
-    src/lzfse_encode_base.c               LZFSE encoder internal functions
-    src/lzfse_encode_tables.h             LZFSE encoder tables
-    
-    src/lzfse_fse.h                       FSE entropy encoder/decoder header
-    src/lzfse_fse.c                       FSE entropy encoder/decoder functions
-    
-    src/lzvn_decode_base.h                LZVN decoder
-    src/lzvn_decode_base.c
-    src/lzvn_encode_base.h                LZVN encoder
-    src/lzvn_encode_base.c
-    
-    src/lzfse_main.c                      Command line tool
+- **Inputs over 2 GiB.** A 256 KiB block path fixes the offset overflow reported upstream (#64):
+  inputs at or above 64 MiB are split into blocks. The format is unchanged.
+- **Windows, including old ones.** MSVC x86/x86-64 and MinGW-w64; Windows x86 works on XP SP3 and
+  x86-64 on Windows 7 or later. The x86 build is checked by hand on a real XP SP3 machine; the
+  other Windows targets are built and tested in CI (`windows-2022`) and under Wine.
+- **`lzfse_decode_buffer_with_status()`.** An additive API that separates "invalid stream",
+  "truncated stream" and "output buffer too small", instead of a single failure value.
+- **Hardened decoder.** Match offsets are computed as integers, with no pointer arithmetic past the
+  end of the destination buffer; damaged input returns an error instead of reading out of bounds.
+- **Safe command line tool.** Refuses to write over its own input (also through a symlink or a hard
+  link) and replaces the output atomically, so an interrupted run never leaves a truncated file.
+- **Opt-in fast encoder preset.** `LZFSE_FAST_ENCODE` (CMake) or `make FAST=1` encodes about 45%
+  faster on mixed data for about 0.2% more size. Same format; see [Benchmarks](#benchmarks).
+- **Little-endian only, by design.** Big-endian targets fail at compile time instead of producing
+  streams that cannot be decoded.
 
-    tests/api-tests.c                     Buffer-to-buffer API tests
-    tests/round-trip.cmake                Command line roundtrip test
-    tests/cli-tests.cmake                 Command line behaviour tests
-    scripts/ci-matrix.sh                  Build and test the supported targets
+## Compatibility
 
-Building on OS X
-----------------
+- The LZFSE format and Apple's API (`lzfse.h`) are kept unchanged. Streams interchange in both
+  directions with Apple's implementation, macOS, iOS, and third-party decoders.
+- **Every stream any version of this line wrote still decodes**, and so does every stream Apple's
+  encoder wrote.
+- The default build is **byte-identical to Apple's encoder** for inputs below 64 MiB; it was
+  verified against Apple's output on a 68-file mixed corpus. At 64 MiB and above the block path
+  produces different bytes in the same format, which cross-decodes in both directions.
+- Corrupt or truncated input makes the decoder return an error status; the command line tool exits
+  with status 1 and leaves no output file behind.
+- Big-endian targets are rejected at compile time; the format is little-endian.
+- Details and limits: [Compatibility and format][wiki-format].
 
-    $ xcodebuild install DSTROOT=/tmp/lzfse.dst
+## Install
 
-Produces the following files in `/tmp/lzfse.dst`:
+There are no prebuilt binaries: build from source (C99 compiler; make or CMake 3.5 or later).
 
-    usr/local/bin/lzfse                   command line tool
-    usr/local/include/lzfse.h             LZFSE library header
-    usr/local/lib/liblzfse.a              LZFSE library
+```sh
+make                                   # build/bin/lzfse and build/bin/liblzfse.a
+# or
+cmake -S . -B build && cmake --build build
+sudo cmake --install build             # or: make install INSTALL_PREFIX=/usr/local
+```
 
-Building on Linux
------------------
+Platforms: Linux x86, x86-64 and ARM64; Windows x86 (XP SP3 or later) and x86-64 (Windows 7 or
+later), with MSVC or MinGW-w64; macOS on Intel and Apple Silicon.
 
-Tested on Ubuntu 15.10 with gcc 5.2.1 and clang 3.6.2. Should work on any recent distribution.
+The release archive `lzfse-ex-<version>-embed.tar.gz` carries the 14 library `.c`/`.h` files for
+vendoring into another project (no command line tool). See [Installing][wiki-installing].
 
-    $ make install INSTALL_PREFIX=/tmp/lzfse.dst/usr/local
+## Using lzfse-ex
 
-Produces the following files in `/tmp/lzfse.dst`:
+The tool is a filter with explicit file names; it has no suffix conventions.
 
-    usr/local/bin/lzfse                   command line tool
-    usr/local/include/lzfse.h             LZFSE library header
-    usr/local/lib/liblzfse.a              LZFSE library
+| Flag | Meaning |
+|---|---|
+| `-encode` | compress |
+| `-decode` | decompress |
+| `-i FILE` | input file (default: stdin) |
+| `-o FILE` | output file (default: stdout); written atomically |
+| `-v` | verbose statistics on stderr (repeatable) |
+| `-h` | usage |
 
-Building with cmake
--------------------
+Exit status is 0 on success and 1 on any error. The input is read entirely into memory, so peak
+memory is about the size of the input plus the output buffer. The destination may not be the input
+file, directly or through a link. Full details: [Using lzfse-ex][wiki-using].
 
-    $ mkdir build
-    $ cd build
-    $ cmake ..
-    $ make install
+## Benchmarks
 
-Installs the header, library, and command line tool in `/usr/local`.
+Compressed size and speed, measured with lzfse-ex 1.0.4 on 2026-12-02: Intel Xeon E5-2697A v4 @
+2.60 GHz, Linux x86-64, single thread, CMake Release build, warm cache, best of three runs.
+Speeds are end-to-end with the command line tool, including reading and writing the file; the
+library-API numbers quoted in older notes (such as the 1.0.4 release notes) are not comparable.
 
-Supported platforms
--------------------
-
-The library and command line tool support:
-
-    Linux     x86 (32-bit), x86-64, arm64
-    Windows   x86 (Windows XP SP3 or later), x86-64 (Windows 7 or later)
-    macOS     x86-64 and arm64
-
-MSVC and MinGW-w64 are supported on Windows. Only little-endian targets are
-supported; big-endian systems are not (the LZFSE format is little-endian).
-
-Windows XP SP3 x86 is tested by hand: the x86 binaries pass the test suite,
-`codec_check` and roundtrips up to 10 MB on a real XP SP3 machine. The x86-64
-target requires Windows 7 or later.
-
-On a Linux host, `scripts/ci-matrix.sh` builds and tests every target whose
-toolchain is installed: 32-bit builds with `-m32`, ARM64 with the GNU cross
-compiler and qemu-user, and Windows builds with MinGW-w64 run under Wine.
-Missing toolchains are reported and skipped. The sanitizer build
-(AddressSanitizer + UndefinedBehaviorSanitizer) is part of the matrix as well.
-
-    $ ./scripts/ci-matrix.sh
-    $ ./scripts/ci-matrix.sh linux-x64 windows-x64   # only these targets
-
-With CMake, `ctest` runs the same tests:
-
-    $ cmake -S . -B build && cmake --build build && ctest --test-dir build
-
-Encoder tuning
---------------
-
-The default encoder is byte-identical to Apple's. `LZFSE_FAST_ENCODE` trades a
-little compression ratio for encoding speed; the format is unchanged, so the
-streams still decode with Apple's LZFSE, macOS, zpaq-std's ZPAQL decoder, etc.
-
-    cmake -S . -B build -DLZFSE_FAST_ENCODE=ON    # or: make FAST=1
-
-| Dataset | Default | Fast | Change |
+| Dataset | Size | Default | Fast preset |
 |---|---|---|---|
-| Mixed corpus, 52 MB (text, image, audio, executables, documents) | 79.60% | 79.78% | +0.2% size, 70 → ~100 MB/s encode |
-| Text files, 1.7 MB | 19.54% | 20.00% | +2.3% size, 75 → 102 MB/s |
-| Repeated log lines, 40 MB | 5.33% | 5.20% | −2.5% size, 137 → 196 MB/s |
-| Zeros, 40 MB | 24.8 KB | 29.4 KB | +18.6% size, 19 → 129 MB/s |
+| Mixed corpus (text, image, audio, executables, documents) | 52.1 MB | 79.66%, 57.7 MB/s | 79.84%, 83.8 MB/s |
+| Repeated log lines | 40.0 MB | 5.33%, 116.4 MB/s | 5.20%, 169.4 MB/s |
+| Zeros | 40.0 MB | 24,835 B (0.06%), 9.7 MB/s | 29,444 B (0.07%), 114.1 MB/s |
 
-Decoding speed and the decoder are unaffected. The preset uses a hash width of
-2 and stops scanning a match beyond the maximum encodable length (2359 bytes).
-The output is no longer byte-identical to Apple's, but it is the same format
-(cross-decoding verified in both directions).
+Decoding the mixed corpus with the default stream runs at 195.3 MB/s on the same machine; the
+decoder and its speed do not depend on the preset. The fast preset is not byte-identical to
+Apple's, but it writes the same format and was cross-decoded in both directions. Method and more
+sets: [Benchmarks][wiki-benchmarks].
 
-The individual tunables in `src/lzfse_tunables.h` (`HASH_BITS`, `HASH_WIDTH`,
-`GOOD_MATCH`, `LZVN_THRESHOLD`) can also be overridden with `-D` flags, at the
-cost of changing the encoder workspace size.
+## Library
 
-Ecosystem
----------
+The API is Apple's: `lzfse_encode_buffer()` / `lzfse_decode_buffer()`, plus the additive
+`lzfse_decode_buffer_with_status()`.
 
-[zpaq-std](https://github.com/YadeWira/zpaq-std) 1.6.0 and later bundle
-`lzfse-ex` 1.0.3 as their LZFSE codec; its `-ma:lzfse` output is byte-for-byte
-identical to Apple's encoder.
+```c
+#include "lzfse.h"
 
-Bindings
---------
+size_t size = lzfse_encode_buffer(out, out_cap, in, in_size, NULL);
+if (size == 0) { /* out_cap is too small (or the input is unusable) */ }
 
-Python: [dimkr/pylzfse](https://github.com/dimkr/pylzfse)
+size_t decoded = 0;
+int status = lzfse_decode_buffer_with_status(out, out_cap, in, in_size,
+                                             NULL, &decoded);
+if (status != LZFSE_DECODE_STATUS_OK) { /* invalid, truncated, or dst full */ }
+```
 
+`aux` may be `NULL`; pass `lzfse_encode_scratch_size()` / `lzfse_decode_scratch_size()` bytes to
+avoid an allocation. Header, ownership rules and examples: [Library API][wiki-api]. This codec is
+also vendored by [zpaq-std][zpaq-std].
+
+## Safety and robustness
+
+- **Sanitizers in CI.** Every push builds and runs the test suite on every CI platform, and a
+  dedicated Linux job runs it under AddressSanitizer and UndefinedBehaviorSanitizer.
+- **Corrupt input.** `codec_check` (from zpaq-std) and the round-trip suite exercise random and
+  truncated streams: the decoder returns an error status, never reads out of bounds.
+- **No partial writes.** The command line tool writes a temporary file in the destination
+  directory, syncs it, and renames it into place; a kill, a full disk or a failed decode leaves
+  the previous file untouched. Writing over the input is refused.
+- **What it does not do.** The LZFSE format has no checksum and no stored size, so the decoder
+  cannot detect silent corruption and cannot authenticate data; it does not repair damaged
+  streams. If you need integrity, store a hash next to the file.
+- **Reporting a bug.** Open an issue at <https://github.com/YadeWira/lzfse-ex/issues> with the
+  version, platform, compiler and the command or the smallest input that reproduces it. See the
+  [FAQ][wiki-faq].
+
+## Building
+
+```sh
+make                                   # Makefile build
+cmake -S . -B build && cmake --build build && ctest --test-dir build
+./scripts/ci-matrix.sh                 # Linux x64/x86/ARM64, MinGW+Wine, sanitizers
+SIZE_MB=3072 ./scripts/test-large-inputs.sh build/matrix/linux-x64/lzfse
+```
+
+`ci-matrix.sh` builds and tests every target whose toolchain is installed and reports the ones it
+skips; the large-input script covers the block path with inputs over 2 GiB. Toolchains, cross
+builds and what each test covers: [Building][wiki-building] and [Testing][wiki-testing].
+
+## License
+
+BSD 3-Clause, Copyright (c) 2015-2016 Apple Inc. See [LICENSE](LICENSE).
+
+[ci]: https://github.com/YadeWira/lzfse-ex/actions/workflows/ci.yml
+[ci-badge]: https://github.com/YadeWira/lzfse-ex/actions/workflows/ci.yml/badge.svg
+[release]: https://github.com/YadeWira/lzfse-ex/releases/latest
+[release-badge]: https://img.shields.io/github/v/release/YadeWira/lzfse-ex
+[wiki-api]: https://github.com/YadeWira/lzfse-ex/wiki/Library-API
+[wiki-benchmarks]: https://github.com/YadeWira/lzfse-ex/wiki/Benchmarks
+[wiki-building]: https://github.com/YadeWira/lzfse-ex/wiki/Building
+[wiki-faq]: https://github.com/YadeWira/lzfse-ex/wiki/FAQ
+[wiki-format]: https://github.com/YadeWira/lzfse-ex/wiki/Compatibility-and-format
+[wiki-installing]: https://github.com/YadeWira/lzfse-ex/wiki/Installing
+[wiki-testing]: https://github.com/YadeWira/lzfse-ex/wiki/Testing
+[wiki-using]: https://github.com/YadeWira/lzfse-ex/wiki/Using-lzfse-ex
+[zpaq-std]: https://github.com/YadeWira/zpaq-std
