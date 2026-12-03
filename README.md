@@ -29,8 +29,9 @@ decodes with Apple's implementation, and every stream Apple's implementation wro
   "truncated stream" and "output buffer too small", instead of a single failure value.
 - **Hardened decoder.** Match offsets are computed as integers, with no pointer arithmetic past the
   end of the destination buffer; damaged input returns an error instead of reading out of bounds.
-- **Safe command line tool.** Refuses to write over its own input (also through a symlink or a hard
-  link) and replaces the output atomically, so an interrupted run never leaves a truncated file.
+- **Safe command line tool.** Common `a`/`x`/`t`/`list`/`info`/`bench`/`selftest` commands over the
+  unchanged codec; `a` verifies its own output; writing over the input is refused (also through a
+  link) and the output is replaced atomically, so an interrupted run never leaves a truncated file.
 - **Opt-in fast encoder preset.** `LZFSE_FAST_ENCODE` (CMake) or `make FAST=1` encodes about 45%
   faster on mixed data for about 0.2% more size. Same format; see [Benchmarks](#benchmarks).
 - **Little-endian only, by design.** Big-endian targets fail at compile time instead of producing
@@ -69,20 +70,31 @@ vendoring into another project (no command line tool). See [Installing][wiki-ins
 
 ## Using lzfse-ex
 
-The tool is a filter with explicit file names; it has no suffix conventions.
+```sh
+lzfse a file                 # -> file.lzfse
+lzfse x file.lzfse           # -> file
+lzfse t file.lzfse           # verify, write nothing
+lzfse list file.lzfse        # one line per block
+lzfse info anything          # describe it, or say it is not ours
+lzfse bench file             # measured speed on this machine
+lzfse selftest               # internal round trips
+```
 
-| Flag | Meaning |
+| Option | Meaning |
 |---|---|
-| `-encode` | compress |
-| `-decode` | decompress |
-| `-i FILE` | input file (default: stdin) |
-| `-o FILE` | output file (default: stdout); written atomically |
-| `-v` | verbose statistics on stderr (repeatable) |
-| `-h` | usage |
+| `-o FILE`, `--output-dir=DIR` | exact output, or where derived outputs go |
+| `-f`, `--force` | replace an existing output |
+| `-q`, `-n`, `--dry-run`, `--stdout`, `-` | quiet, no writes, stdout, stdin |
+| `--no-verify`, `--no-sync`, `--max-output=SIZE` | tuning |
+| `--json`, `--color=WHEN`, `--progress=WHEN` | machine output and presentation |
+| `-encode`, `-decode`, `-i`, `-v` | legacy flags, unchanged |
 
-Exit status is 0 on success and 1 on any error. The input is read entirely into memory, so peak
-memory is about the size of the input plus the output buffer. The destination may not be the input
-file, directly or through a link. Full details: [Using lzfse-ex][wiki-using].
+`a` verifies its output by decoding it and comparing with the input (exit 3 if
+they differ); `--no-verify` turns that off. An existing output is not replaced
+without `-f`, and writing over the input is refused, also through a link. A
+failure on one file does not stop the others; the run exits 1 at the end.
+Naming rules and exit codes: [doc/CLI.md](doc/CLI.md) and
+[Using lzfse-ex][wiki-using].
 
 ## Benchmarks
 

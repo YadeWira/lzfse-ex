@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Command line tool: new commands `a`, `x`, `t`, `list`, `info`, `bench` and
+  `selftest`, plus `--version`. They build on the same encoder and decoder:
+  the compressed bytes do not change.
+- `a` verifies its own output before writing it (`--no-verify` turns it off);
+  a mismatch exits 3 as an internal bug.
+- An existing output is not replaced without `-f`, and writing over the input
+  file is refused, including through a symbolic link or a hard link.
+- Atomic output: a temporary in the destination directory, sync and rename;
+  an interrupted run never leaves a truncated file under the final name.
+- Several input files: one failure does not stop the run; it exits 1 at the
+  end. Exit status is 0/1/2/3 (success, file, usage, bug) for the new
+  commands.
+- `list` describes the block structure (type, decoded and stored bytes); `info`
+  recognizes a stream by its magic and says "not ours" for anything else;
+  `bench` measures both directions on this machine.
+- `--json` for `list` and `info`, `--color`/`--progress` with terminal
+  detection (`NO_COLOR`, `TERM=dumb`, pipes, old Windows consoles), `-q`,
+  `-n`, `--stdout`, `-`, `--output-dir`, `--max-output` and `--clean-temps`.
+- The legacy `-encode`/`-decode` interface keeps its previous behavior and
+  still overwrites its output, as upstream did.
+
 ## 1.0.4 — 2026-10-30
 
 - Command line tool: `-v` no longer prints `inf`/`nan` for an empty input or
